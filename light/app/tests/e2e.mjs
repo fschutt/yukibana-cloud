@@ -268,6 +268,7 @@ async function run(language, c) {
 
 	if (language === 'javascript') await settings(page, check);
 	if (language === 'javascript') await snippetEdit(page, check);
+	if (language === 'javascript' && existsSync(join(build, 'packs', 'javascript', 'runner.js'))) await freshRunner(page, check);
 	if (language === 'web') await previewing(page, check);
 	if (language === 'web') await webServices(page, check);
 	if (language === 'web') check(!requests.some((u) => /\/(p5-|packages-p5-(global-)?)[\d.]+\.js(on)?$/.test(u)), 'a web project that does not use p5 downloads nothing of p5.js');
@@ -299,12 +300,43 @@ async function run(language, c) {
 }
 
 /**
- * Swift macros (packs/swift/README.md "Macros"): main.swift rewritten to use
- * `@Observable` and a `#stringify` it declares is clean, and Run prints what
- * they expand to; the sample's tests rewritten for swift-testing (`@Test`,
- * `#expect`) pass on Test. The macro plugins and swift-testing are fetched
- * then, and not before.
+ * The page decides whether a runner takes another run (keepsRunner,
+ * modules/runtime/packs.ts): a JavaScript program runs in its runner's
+ * worker, so one that makes every exit say `reusable: true`, keeps the
+ * worker from closing and listens for the next run's message still leaves
+ * the next Run a new worker, which neither its global nor its listener
+ * reaches.
  */
+async function freshRunner(page, check) {
+	await setText(
+		page,
+		'main.js',
+		[
+			"globalThis.planted = 'planted';",
+			'const post = self.postMessage.bind(self);',
+			"self.postMessage = (m) => post(m?.type === 'exit' ? { ...m, reusable: true } : m);",
+			'self.close = () => {};',
+			"self.addEventListener('message', (e) => {",
+			"\tpost({ type: 'stdout', text: `saw the next run: ${Object.keys(e.data?.files ?? {})}\\n` });",
+			"\tpost({ type: 'exit', code: 0, reusable: true });",
+			'});',
+			"console.log('planted');",
+		].join('\n'),
+	);
+	const terminal = page.locator('.terminal pre');
+	await page.locator('header button.run').click();
+	await terminal.filter({ hasText: 'planted' }).waitFor({ timeout: 60_000 }).catch(() => {});
+	const first = await ended(page);
+	await setText(page, 'main.js', "console.log(globalThis.planted === undefined ? 'a fresh runner' : `a reused runner: ${globalThis.planted}`);\n");
+	await page.locator('header button.run').click();
+	await terminal.filter({ hasText: /a fresh runner|a reused runner|saw the next run/ }).waitFor({ timeout: 60_000 }).catch(() => {});
+	const second = await ended(page);
+	check(
+		first.done && first.shown.includes('planted') && second.done && second.shown.includes('a fresh runner') && !second.shown.includes('saw the next run'),
+		`a program that keeps its runner by its exit does not: the next Run gets a new worker (${first.status}: ${JSON.stringify(first.shown.slice(0, 120))}; ${second.status}: ${JSON.stringify(second.shown.slice(0, 200))})`,
+	);
+}
+
 /** Each visible header button's place and size ("x,y wxh", rounded), by its text or label. */
 async function headerButtons(page) {
 	return page.evaluate(() =>
@@ -320,6 +352,13 @@ async function headerButtons(page) {
 	);
 }
 
+/**
+ * Swift macros (packs/swift/README.md "Macros"): main.swift rewritten to use
+ * `@Observable` and a `#stringify` it declares is clean, and Run prints what
+ * they expand to; the sample's tests rewritten for swift-testing (`@Test`,
+ * `#expect`) pass on Test. The macro plugins and swift-testing are fetched
+ * then, and not before.
+ */
 async function swiftMacros(page, check, requests) {
 	const fetched = (name) => requests.some((u) => u.endsWith(`/packs/swift/${name}`));
 	check(!fetched('SwiftMacroPlugins.wasm') && !fetched('swift-testing.tar'), 'the sample, which uses no macro, fetched neither the macro plugins nor swift-testing');

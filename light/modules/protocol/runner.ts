@@ -209,7 +209,12 @@ export type FromRunner =
 	| { type: OutputStream; text: string }
 	/** The runner is waiting for a line; `streaming`: it asks for the whole run and may not be blocked. */
 	| { type: 'stdin'; streaming?: boolean }
-	/** The last message of a run; 0 is success. `reusable`: the worker takes another run. */
+	/**
+	 * The last message of a run; 0 is success. `reusable`: the worker can take
+	 * another run. Only a hint that turns reuse off: the page gives another
+	 * run only to a runner it knows keeps the runtime's `keepsRunner`
+	 * promise, since a program in the runner's worker could send this.
+	 */
 	| { type: 'exit'; code: number; reusable?: boolean }
 	/** `trace`: the program's system calls; `kernel`: an emulated machine's console. */
 	| { type: 'trace' | 'kernel'; text: string }

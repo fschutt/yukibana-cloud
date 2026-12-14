@@ -104,9 +104,9 @@ export function fakeTransport({ crossOriginIsolated = true, origin = 'https://do
 /** What a runner of these tests needs: input is optional, the packs may be anywhere. */
 export const OPTIONAL_STDIN = { runner: { default: { crossOriginIsolated: 'optional-stdin', sameOriginPacks: false } } };
 
-/** A runner a host bundled itself, as Hylo's site does. */
-export function hostBuilt(name = 'Hylo', requires = OPTIONAL_STDIN) {
-	return { name, worker: () => new FakeWorker(), requires };
+/** A runner a host bundled itself, as Hylo's site does, and vouches runs no program in its own worker (`keepsRunner`) unless told otherwise. */
+export function hostBuilt(name = 'Hylo', requires = OPTIONAL_STDIN, { keepsRunner = true } = {}) {
+	return { name, worker: () => new FakeWorker(), requires, keepsRunner };
 }
 
 /** A served pack whose locator answers `stillCurrent` with `currency` and counts every call. */

@@ -409,3 +409,123 @@ test('a run stopped while it waited for the last cancel never reaches the runner
 	assert.equal(runners[0].cancels, 1);
 	assert.equal(session.busy, false);
 });
+
+test('a JavaScript runner is never given another run, even when its program posts exit with reusable: true', async () => {
+	const { session, runners, transport } = sessionOf(served({ id: 'javascript', name: 'JavaScript' }));
+	const first = recorder();
+	session.run(request('run', 'self.postMessage({ type: "exit", code: 0, reusable: true })'), first.listener);
+	await settle();
+	runners[0].post({ type: 'exit', code: 0, reusable: true });
+	assert.equal(first.state.kind, 'ended');
+	assert.equal(runners[0].terminated, true, 'the worker the program ran in is terminated');
+	assert.deepEqual(session.state, { kind: 'idle' });
+	const second = recorder();
+	const handle = session.run(request('run', 'the next project'), second.listener);
+	assert.equal(second.states[0].kind, 'loading', 'the next run waits for a new runner');
+	await settle();
+	handle.input('a secret');
+	runners[1].post({ type: 'stdin' });
+	assert.equal(transport.starts, 2);
+	assert.equal(runners[0].runs.length, 1, "the old worker never sees the next run's files");
+	assert.deepEqual(runners[0].inputs, [], 'nor what is typed into it');
+	assert.equal(runners[1].runs[0].files['main.hylo'], 'the next project');
+	assert.deepEqual(runners[1].inputs, ['a secret\n']);
+});
+
+test('a JavaScript runner whose program exits normally, or answers a cancel as reusable, is terminated too', async () => {
+	const { session, runners } = sessionOf(served({ id: 'javascript', name: 'JavaScript' }));
+	session.run(request(), recorder().listener);
+	await settle();
+	runners[0].post({ type: 'stdout', text: '1\n' }, { type: 'exit', code: 0 });
+	assert.equal(runners[0].terminated, true);
+	const looping = session.run(request('run', 'loop'), recorder().listener);
+	await settle();
+	runners[1].post({ type: 'phase', text: 'Running' });
+	looping.cancel();
+	const next = recorder();
+	session.run(request('run', 'print 2'), next.listener);
+	runners[1].post({ type: 'exit', code: 130, reusable: true });
+	assert.equal(runners[1].terminated, true, 'a cancelled run on a worker in which project code ran ends that worker');
+	assert.equal(runners[1].runs.length, 1);
+	await settle();
+	assert.equal(runners.length, 3, 'the run that waited for the cancel starts on a new runner');
+	assert.equal(runners[2].runs[0].files['main.hylo'], 'print 2');
+});
+
+test('Haskell, whose programs run in GHC in the runner itself, and a host-built runner its host does not vouch for, are never kept', async () => {
+	for (const source of [served({ id: 'haskell', name: 'Haskell' }), hostBuilt('Bundled', undefined, { keepsRunner: false })]) {
+		const { session, runners } = sessionOf(source);
+		session.run(request(), recorder().listener);
+		await settle();
+		runners[0].post({ type: 'exit', code: 0, reusable: true });
+		assert.equal(runners[0].terminated, true, source.name ?? source.pack.name);
+		session.run(request(), recorder().listener);
+		await settle();
+		assert.equal(runners.length, 2);
+	}
+});
+
+test('a compiler whose programs never run in its own worker (Go) keeps its runner, warm, for the next run', async () => {
+	const { session, runners, transport } = sessionOf(served({ id: 'go', name: 'Go' }));
+	session.run(request(), recorder().listener);
+	await settle();
+	runners[0].post({ type: 'phase', text: 'Compiling' }, { type: 'exit', code: 0, reusable: true });
+	assert.equal(runners[0].terminated, false);
+	assert.deepEqual(session.state, { kind: 'ready' });
+	const second = recorder();
+	session.run(request('run', 'print 2'), second.listener);
+	assert.deepEqual(second.states[0], { kind: 'running', phase: 'Starting', waiting: false }, 'the next run starts at once, on the loaded compiler');
+	assert.equal(runners[0].runs.length, 2, 'its request was sent without waiting for a start');
+	assert.equal(transport.starts, 1);
+});
+
+test("a kept compiler's exit without reusable: true still ends its worker: the runner's word can only turn reuse off", async () => {
+	const { session, runners } = sessionOf(served({ id: 'go', name: 'Go' }));
+	session.run(request(), recorder().listener);
+	await settle();
+	runners[0].post({ type: 'exit', code: 1, reusable: false });
+	assert.equal(runners[0].terminated, true);
+});
+
+test('a Rust runner that ran a program under Miri is never given another run, though one that ran a compiled program is', async () => {
+	const { session, runners } = sessionOf(served({ id: 'rust', name: 'Rust' }));
+	session.run(request(), recorder().listener);
+	await settle();
+	runners[0].post({ type: 'exit', code: 0, reusable: true });
+	assert.equal(runners[0].terminated, false, 'a compiled program ran in a WASI instance of its own');
+	session.run({ ...request('test'), options: { miri: 'x86_64' } }, recorder().listener);
+	assert.deepEqual(runners[0].runs[1].options, { miri: 'x86_64' });
+	runners[0].post({ type: 'exit', code: 0, reusable: true });
+	assert.equal(runners[0].terminated, true, 'Miri could have changed the sysroot and crates the worker keeps, whatever its runner says');
+	const next = recorder();
+	session.run(request('run', 'print 2'), next.listener);
+	await settle();
+	assert.equal(runners.length, 2);
+	assert.equal(runners[0].runs.length, 2, 'the next run never reaches that worker');
+	assert.equal(runners[1].runs[0].files['main.hylo'], 'print 2');
+	runners[1].post({ type: 'exit', code: 0, reusable: true });
+	assert.equal(runners[1].terminated, false, 'its new worker, which ran no Miri, is kept again');
+});
+
+test('what a dropped worker sends after the exit that dropped it, in the same batch, reaches no later run', async () => {
+	for (const how of ['ended', 'stopped']) {
+		const { session, runners } = sessionOf(served({ id: 'javascript', name: 'JavaScript' }));
+		const next = recorder();
+		const first = session.run(request('run', 'loop'), (event) => {
+			// A direct caller that runs again from the run's last state, as a Restart button does.
+			if (event.type === 'state' && event.state.kind === how) session.run(request('run', 'print 2'), next.listener);
+		});
+		await settle();
+		runners[0].post({ type: 'phase', text: 'Running' });
+		if (how === 'stopped') first.cancel();
+		runners[0].post({ type: 'exit', code: 0, reusable: true }, { type: 'stdout', text: 'spoofed\n' }, { type: 'exit', code: 0, reusable: true });
+		assert.equal(runners[0].terminated, true, how);
+		assert.equal(next.state.kind, 'loading', `${how}: the next run waits for its new worker`);
+		assert.equal(next.text(), '', how);
+		await settle();
+		assert.equal(runners.length, 2, how);
+		runners[1].post({ type: 'stdout', text: '2\n' }, { type: 'exit', code: 0 });
+		assert.equal(next.text(), '2\n', how);
+		assert.deepEqual(next.state, { kind: 'ended', code: 0, seconds: 0 }, how);
+	}
+});

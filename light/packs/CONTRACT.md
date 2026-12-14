@@ -124,7 +124,7 @@ ignores them.
 A pack may also run the project. It does so with a second, independent
 module worker, `app/static/packs/<id>/runner.js`, which the app starts when
 the user presses **Run** (and stops on **Stop**, see "Cancelling", or
-terminates when the program ends without saying it is reusable). A runner shares nothing with `server.js` at run time, so the language
+terminates when the program ends, unless it keeps the runner; see below). A runner shares nothing with `server.js` at run time, so the language
 server's download is never a prerequisite for running and vice versa; the
 two may of course share files (a toolchain's wasm, headers) by URL so the
 browser and service worker cache them once.
@@ -141,13 +141,24 @@ A runner that can run again after its program ends says so with
 `reusable: true` on its `exit`, and must then accept another `run` or
 `test` message, with new files and a new stdin buffer, as if it had just
 started; a run it has not finished must not be disturbed by one that
-arrives. A page keeps such a worker for the next run instead of starting
-another (`RunnerPool` in `light/modules/runtime/run-pool.ts`: one runner
-per pack per page, shared by its snippets), and the app also starts one
-ahead of the first run for a language with `warmRunner`. The Swift runner
-does, so only the first Run loads its compiler, linker and sysroot. The Haskell runner does too: GHC, linked and warm, then answers
-in a fraction of a second, and Chromium compiles the wasm of only a few
-new workers in a row while the language server's GHC is alive.
+arrives. Whether it gets one is the page's decision, never the runner's:
+a program that runs in the runner's own worker could send that `exit`
+itself, or change the worker's globals, and then read the next run's
+files and input. So a page keeps a worker for the next run only if the
+runner said `reusable: true` and the page's own table names its pack and
+that run: `keepsRunner` in `light/modules/runtime/packs.ts` states what
+such a runner must promise, and `KEPT_RUNNERS` names the packs that do
+(Go, Rust except under Miri, Swift, Kotlin). Any other runner is
+terminated after each run, whatever it says. A kept
+runner takes the next run (`RunnerPool` in
+`light/modules/runtime/run-pool.ts`: one runner per pack per page, shared
+by its snippets), so only the first Swift Run loads its compiler, linker
+and sysroot. The app also starts one ahead of the first run for a language
+with `warmRunner`, and again after each run that ended its worker: the
+Haskell runner, whose programs run in GHC's interpreter in its own worker,
+is never kept, and loads GHC again behind the scenes after every run (a
+cost: Chromium compiles the wasm of only a few new workers in a row while
+the language server's GHC is alive).
 
 ## Protocol
 

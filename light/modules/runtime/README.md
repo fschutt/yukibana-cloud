@@ -38,6 +38,12 @@ credentials).
   only that run's events, re-runs that stop the previous run with
   `cancel` and keep the runner, other snippets `queued` with the run they
   wait for named. Warm runners only when the host asks (`warm`).
+* The page decides whether a runner takes another run, never the runner: a
+  session keeps a worker after a run only if `keepsRunner` (packs.ts, which
+  states what a kept runner promises) keeps its source after every run it
+  was sent (`KEPT_RUNNERS` for served packs, `keepsRunner` set by the host
+  for a worker it bundled) and the runner's `exit` said `reusable: true`.
+  Messages a dropped worker sent after that `exit` reach no run.
 
 ## Stability
 
@@ -54,7 +60,9 @@ must know, both already promised in the doc comments: a run's first state
 reaches `onEvent` before `RunnerPool.run` returns its handle, so a button
 made from that first state reads the handle when clicked; and the pool keys
 a host-built source by its `worker` function, so a page makes one source per
-runner and reuses it.
+runner and reuses it. One change since, for security: a runner is no longer
+kept because its `exit` says `reusable: true`; a host-built source is kept
+only when it says `keepsRunner: true`, as Hylo's does.
 
 The language server and preview sessions are not covered: they come with M7.
 
@@ -65,8 +73,9 @@ The language server and preview sessions are not covered: they come with M7.
 * `packs.ts`: `PackId`, `PackLocator` (`unpinned`, `pinned`, with
   `file`, `packInfo` and `stillCurrent`), pack.json and index.json readers,
   `WorkerFactory` (`moduleWorkerFactory`, `blobTrampolineFactory`,
-  `factoryFor`), `SessionSource`, `sourceProblem`, `sourceLimitation`
-  and `startWorker`.
+  `factoryFor`), `SessionSource`, `sourceProblem`, `sourceLimitation`,
+  `startWorker`, and which runners are kept between runs (`KEPT_RUNNERS`,
+  `RUNNER_ENDING_OPTIONS`, `keepsRunner`).
 * `transport.ts`: `RunnerTransport`, `RunnerHandle` and `workerTransport`.
 * `run-session.ts`: `RunSession` (one runner of one source and its run),
   `RunState`, `RunEvent`, `RunFailure`, and the silence and cancel

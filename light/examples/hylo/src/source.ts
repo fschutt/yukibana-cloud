@@ -28,12 +28,16 @@ export const READING_REQUIRES: Requires = { runner: { default: { crossOriginIsol
  * end-to-end test reads it). The pool keys a host-built source by its
  * `worker` function, so a page makes one source per runner and reuses it
  * for every snippet: two sources made from one `create` would be two
- * runners.
+ * runners. Its runner is kept between runs: it keeps the promise
+ * `keepsRunner` (runtime/packs.ts) states, since Hylo's runner
+ * (hylo-runner.ts) and the reading stand-in run each program in a new WASI
+ * instance in the program worker they create, never in their own worker.
  */
 export function hostBuiltSource(name: string, create: () => Worker, requires: Requires, started: () => void): SessionSource {
 	return {
 		name,
 		requires,
+		keepsRunner: true,
 		worker: () => {
 			started();
 			return create();

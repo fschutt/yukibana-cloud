@@ -26,10 +26,17 @@
  *   phase before it downloads, so a stalled download was never failed.
  * - **Cancelling keeps a warm runner.** Stopping a run sends the runner
  *   `cancel`; one that understands it stops the program and answers `exit`
- *   with `reusable: true`, and the worker (a loaded compiler) is kept. Only
- *   if no `exit` comes within `cancelGraceMs` is the worker terminated.
- * - **Reuse.** After an `exit` with `reusable: true` the worker takes the
- *   next run; otherwise it is terminated and the next run starts another.
+ *   with `reusable: true`, and a worker the page keeps ({@link keepsRunner})
+ *   is kept with what it loaded (a compiler). Only if no `exit` comes within
+ *   `cancelGraceMs` is the worker terminated.
+ * - **The page decides reuse.** After an `exit` the worker takes the next
+ *   run only if the page keeps runners of its source and of every run it
+ *   was sent ({@link keepsRunner}) and the `exit` says `reusable: true`;
+ *   otherwise it is terminated and the next run starts another. A program
+ *   running in the runner's worker can send `exit` itself, so the runner's
+ *   word can only turn reuse off: a worker in which project code ran is
+ *   never given another run, and never sees another run's files or input.
+ *   Nor is a message the worker sent after the `exit` that dropped it.
  * - **A run asked for while one is being cancelled waits for it.** Its
  *   request reaches the runner only once the cancelled run has answered
  *   `exit` or its worker was terminated, never alongside it, so a host may
@@ -41,7 +48,7 @@
 import { isLoadingProgress, type LoadingProgress } from '../protocol/loading.ts';
 import type { RequirementProblem } from '../protocol/requirements.ts';
 import { readFromRunner, type DebugProgram, type FromRunner, type OutputStream, type TestReport } from '../protocol/runner.ts';
-import { loadFailure, sourceLimitation, sourceProblem, type SessionSource } from './packs.ts';
+import { keepsRunner, loadFailure, sourceLimitation, sourceProblem, type SessionSource } from './packs.ts';
 import type { RunnerHandle, RunnerTransport, RunRequest } from './transport.ts';
 
 /**
@@ -225,6 +232,8 @@ export class RunSession {
 	#cancellingNow = false;
 	#silence: unknown = null;
 	#disposed = false;
+	/** The page may give the worker another run ({@link keepsRunner}): set when it starts, cleared for good by a run sent to it that rules that out (Rust under Miri). */
+	#keepable = false;
 	readonly #silenceMs: number;
 	readonly #graceMs: number;
 	readonly #timers: Timers;
@@ -274,7 +283,8 @@ export class RunSession {
 	 * progress, or after {@link dispose}. While the last run is still being
 	 * cancelled (from its own `stopped` event, say) the run is accepted and
 	 * its request is sent once the cancel is over: to the same runner if it
-	 * answered as reusable, to a new one otherwise.
+	 * answered as reusable and the page keeps it ({@link keepsRunner}), to a
+	 * new one otherwise.
 	 */
 	run(request: SessionRequest, emit: (event: RunEvent) => void): SessionRun {
 		if (this.#disposed) throw new Error(`the ${this.name} run session has been disposed`);
@@ -309,7 +319,7 @@ export class RunSession {
 		this.#armSilence();
 		const early = this.#early;
 		this.#early = [];
-		if (early.length > 0) this.#receive(early);
+		if (early.length > 0 && this.#handle !== null) this.#receive(early, this.#handle);
 		const session = this;
 		return {
 			get state() {
@@ -359,6 +369,7 @@ export class RunSession {
 		this.#loaded = false;
 		this.#downloading = false;
 		this.#early = [];
+		this.#keepable = keepsRunner(this.source);
 		this.#setState({ kind: 'starting', progress: null });
 		this.transport.start(this.source).then(
 			(handle) => {
@@ -369,7 +380,7 @@ export class RunSession {
 				this.#starting = false;
 				this.#handle = handle;
 				handle.onmessages = (batch) => {
-					if (this.#handle === handle) this.#receive(batch);
+					if (this.#handle === handle) this.#receive(batch, handle);
 				};
 				handle.onerror = (message) => {
 					if (this.#handle === handle) this.#failed(message);
@@ -388,7 +399,9 @@ export class RunSession {
 		);
 	}
 
+	/** Sends a run to the worker, which is then kept after it only if the page keeps runners of such a run ({@link keepsRunner}). */
 	#send(message: RunRequest): void {
+		if (!keepsRunner(this.source, message.options)) this.#keepable = false;
 		this.#handle?.send(message);
 	}
 
@@ -552,14 +565,20 @@ export class RunSession {
 		if (!this.#loaded && current.state.kind !== 'loading') this.#update(current, { kind: 'loading', progress: null });
 	}
 
-	/** One batch from the runner, in order. */
-	#receive(batch: readonly unknown[]): void {
+	/**
+	 * One batch from `handle`'s runner, in order, up to the message after
+	 * which its worker is no longer the session's (an `exit` that dropped
+	 * it): what follows in the batch is a dropped program's, and reaches no
+	 * run, not even one already given to a new worker.
+	 */
+	#receive(batch: readonly unknown[], handle: RunnerHandle): void {
 		let output: { stream: OutputStream; pieces: string[] } | null = null;
 		const flush = (): void => {
 			if (output !== null && output.pieces.length > 0) this.#current?.emit({ type: 'output', ...output });
 			output = null;
 		};
 		for (const data of batch) {
+			if (this.#handle !== handle) return;
 			const read = readFromRunner(data);
 			const progress = read.kind === 'known' && read.message.type === 'loading' ? read.message : null;
 			const loading = !this.#loaded;
@@ -651,9 +670,13 @@ export class RunSession {
 		}
 	}
 
-	/** The run ended (or a cancelled one answered): keep a reusable runner, terminate any other. */
+	/**
+	 * The run ended (or a cancelled one answered): keep the runner only if
+	 * the page keeps it after the runs it was sent ({@link keepsRunner}) and
+	 * the runner said `reusable`; terminate any other.
+	 */
 	#exited(reusable: boolean, ended: { current: Current; code: number } | null): void {
-		if (reusable) this.#setState({ kind: 'ready' });
+		if (reusable && this.#keepable) this.#setState({ kind: 'ready' });
 		else {
 			this.#drop();
 			this.#setState({ kind: 'idle' });

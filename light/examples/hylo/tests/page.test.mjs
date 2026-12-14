@@ -28,6 +28,7 @@ function page({ requires = HYLO_REQUIRES } = {}) {
 	const source = {
 		name: 'Hylo',
 		requires,
+		keepsRunner: true,
 		worker: () => {
 			const worker = new InPageRunnerWorker(shop.host());
 			runners.push(worker);

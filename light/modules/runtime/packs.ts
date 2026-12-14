@@ -38,6 +38,7 @@ import {
 	type StartingContext,
 	type WorkerKind,
 } from '../protocol/requirements.ts';
+import type { RunnerOptions } from '../protocol/runner.ts';
 import { pathProblem } from './paths.ts';
 
 /**
@@ -539,10 +540,76 @@ export const WORKER_FILES: Readonly<Record<WorkerKind, string>> = {
  *   page's own protocol major, having been built with the page.
  *
  * Needs, the silence timeout and the failed states apply to both alike.
+ * Whether a runner is given another run is the page's to say, never the
+ * runner's: {@link keepsRunner}.
  */
 export type SessionSource =
 	| { pack: PackInfo; locator: PackLocator }
-	| { name: string; worker: () => Worker; requires: Requires };
+	| {
+			name: string;
+			worker: () => Worker;
+			requires: Requires;
+			/**
+			 * The host vouches that its runner keeps the promise {@link
+			 * keepsRunner} states, so a session may give it another run.
+			 * Absent: never.
+			 */
+			keepsRunner?: boolean;
+	  };
+
+/**
+ * The served packs whose runner a session may give another run
+ * ({@link keepsRunner}, which states what each must promise), by id:
+ * Light's own, as the page knows them, never as a worker says.
+ *
+ * - `go`, `rust`, `swift`: compile in the runner's worker and run a
+ *   WebAssembly (WASI) program there, with only WASI imports, over a root
+ *   and standard input made for that run; a Linux program under QEMU in a
+ *   nested worker the runner terminates. Rust under Miri is the exception
+ *   ({@link RUNNER_ENDING_OPTIONS}).
+ * - `kotlin`: every program in a nested worker (program.js).
+ *
+ * Every other pack gets a new worker for each run. `zig` among them: it
+ * writes the project into the root its standard library and cache live in,
+ * so a project file under `.zig/` would replace them for every later run.
+ * `haskell`: its programs run in GHC's interpreter in the runner's own
+ * worker, in the session and file system the next run compiles in, where a
+ * thread or a global of one run outlives it. `javascript` and `scala`:
+ * their programs run as JavaScript in the runner's worker. And every pack
+ * not named here: a new pack is kept only once it is added, never by
+ * default.
+ *
+ * An id here means Light's pack: a locator that serves another pack under
+ * one of these ids must keep the same promise.
+ */
+export const KEPT_RUNNERS: ReadonlySet<PackId> = new Set(['go', 'kotlin', 'rust', 'swift'] as PackId[]);
+
+/**
+ * The run options (by pack id, then option name) with which a run ends
+ * even a kept pack's worker, whatever its value: `rust`'s `miri`. Miri
+ * runs the program with isolation off over the sysroot and crates the
+ * worker keeps for its whole life, and the WASI shim lets it replace those
+ * files, so a worker that ran one is never given another run.
+ */
+export const RUNNER_ENDING_OPTIONS: ReadonlyMap<PackId, readonly string[]> = new Map([['rust' as PackId, ['miri']]]);
+
+/**
+ * Whether a session may give `source`'s runner another run after a run
+ * with `options` (the request's {@link RunnerOptions}; absent: none) ends.
+ * A runner may be kept only if no project code runs as JavaScript in its
+ * worker, and nothing a program can reach there outlives the run: this is
+ * the one place that promise is stated. A served pack's runner is kept
+ * when {@link KEPT_RUNNERS} names it and `options` has none of its
+ * {@link RUNNER_ENDING_OPTIONS}; a host-built one's when its host set
+ * `keepsRunner`, vouching for the same promise. Pure. A runner's `exit` can
+ * only turn reuse off (`reusable` absent or false), never on: a program
+ * running in the runner's worker could send that message itself.
+ */
+export function keepsRunner(source: SessionSource, options?: RunnerOptions): boolean {
+	if (!('pack' in source)) return source.keepsRunner === true;
+	const { id } = source.pack;
+	return KEPT_RUNNERS.has(id) && !(RUNNER_ENDING_OPTIONS.get(id) ?? []).some((name) => options?.[name] !== undefined);
+}
 
 /** What the page a worker would start on has: its origin and whether it is cross-origin isolated. */
 export interface PageContext {

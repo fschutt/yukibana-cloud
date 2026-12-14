@@ -16,6 +16,7 @@ import { PROTOCOL_MAJOR } from '../protocol/requirements.ts';
 import {
 	blobTrampolineFactory,
 	factoryFor,
+	keepsRunner,
 	loadFailure,
 	moduleWorkerFactory,
 	PackError,
@@ -350,4 +351,19 @@ test("a served pack's worker starts from the file its kind names, and a host-bui
 		assert.equal(own.worker.url, 'bundled');
 		assert.equal(built, 1);
 	});
+});
+
+test("the page keeps only the runners of packs whose programs never run in the runner's worker, nor leave anything there, whatever a pack.json or a runner says", () => {
+	const kept = ['go', 'kotlin', 'rust', 'swift'];
+	const never = ['javascript', 'haskell', 'zig', 'python', 'java', 'scala', 'php', 'cpp', 'stub', 'linux', 'hylo', 'somebody-elses'];
+	const servedPack = (pack, extra = {}) => ({ pack: { id: id(pack), name: pack, protocol: PROTOCOL_MAJOR, build: null, requires: {}, ...extra }, locator: PackLocator.unpinned(LIGHT, { fetch: server({}).fetch }) });
+	for (const pack of kept) assert.equal(keepsRunner(servedPack(pack)), true, pack);
+	for (const pack of never) assert.equal(keepsRunner(servedPack(pack)), false, pack);
+	assert.equal(keepsRunner(servedPack('javascript', { keepsRunner: true })), false, 'a served pack cannot vouch for itself');
+	assert.equal(keepsRunner(servedPack('rust'), { optimization: '3' }), true);
+	assert.equal(keepsRunner(servedPack('rust'), { miri: 'x86_64' }), false, 'not after a run under Miri, which can change the files the worker keeps');
+	assert.equal(keepsRunner(servedPack('go'), { miri: 'x86_64' }), true, 'an option means something only to its own pack');
+	const bundled = { name: 'Hylo', worker: () => new FakeWorker('bundled'), requires: {} };
+	assert.equal(keepsRunner(bundled), false, 'a host-built runner is not kept unless its host says so');
+	assert.equal(keepsRunner({ ...bundled, keepsRunner: true }), true);
 });
